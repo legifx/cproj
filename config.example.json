@@ -1,6 +1,7 @@
 {
   "projects_dirs": ["~/Projects", "~/work"],
   "skip_dirs": ["archive"],
+  "group_dirs": {"~/Projects/acme": "acme-"},
 
   "server": {
     "host": "myserver",

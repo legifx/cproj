@@ -31,7 +31,9 @@ class CprojTest(unittest.TestCase):
                     "XDG_STATE_HOME": str(self.home / ".local/state"), "GIT_AUTHOR_NAME": "t",
                     "GIT_AUTHOR_EMAIL": "t@example.com", "GIT_COMMITTER_NAME": "t", "GIT_COMMITTER_EMAIL": "t@example.com",
                     "WAYLAND_DISPLAY": "", "DISPLAY": ""}
-        self.env.pop("CPROJ_CONFIG", None)
+        for k in ("CPROJ_CONFIG", "CPROJ_SESSION", "CODEX_THREAD_ID", "GEMINI_SESSION_ID",
+                  "ANTIGRAVITY_CONVERSATION_ID", "CLAUDE_SESSION_ID", "HERMES_INTERACTIVE", "_HERMES_GATEWAY"):
+            self.env.pop(k, None)
         self.addCleanup(shutil.rmtree, self.tmp, ignore_errors=True)
 
     def config(self, extra):
@@ -122,9 +124,11 @@ class CprojTest(unittest.TestCase):
 
     def test_badge_slots_per_harness(self):
         self.project("alpha")
-        no_claude = {"CLAUDE_CODE_SESSION_ID": ""}
+        no_claude = {"CLAUDE_CODE_SESSION_ID": "", "ANTIGRAVITY_CONVERSATION_ID": ""}
         self.run_cproj("pick", "alpha", env={**no_claude, "CODEX_THREAD_ID": "t-42"})
         self.assertEqual(self.badge("codex-t-42")["name"], "alpha")
+        self.run_cproj("pick", "alpha", env={**no_claude, "ANTIGRAVITY_CONVERSATION_ID": "agy-99"})
+        self.assertEqual(self.badge("agy-99")["name"], "alpha")
         self.run_cproj("pick", "alpha", env={**no_claude, "HERMES_INTERACTIVE": "1"})
         self.assertIsNotNone(self.badge("hermes"))
         self.run_cproj("pick", "alpha", env={**no_claude, "HERMES_INTERACTIVE": "1", "CPROJ_SESSION": "h-7"})
@@ -140,9 +144,30 @@ class CprojTest(unittest.TestCase):
         self.run_cproj("pick", "alpha")
         line = self.run_cproj("statusline", stdin=json.dumps({"session_id": "test-session", "model": {"display_name": "M"}}))
         self.assertIn("◆ alpha", line)
+        agy_line = self.run_cproj("statusline", stdin=json.dumps({
+            "conversation_id": "test-session", "product": "antigravity", "cwd": str(self.home),
+            "model": {"display_name": "Gemini"}}))
+        self.assertIn("◆ alpha", agy_line)
+        self.assertIn("~/Projects/alpha", agy_line)
         line = self.run_cproj("statusline", stdin=json.dumps({"session_id": "other", "cwd": str(self.projects / "beta/src")}))
         self.assertIn("◇ beta", line)
         self.assertIn("no project", self.run_cproj("statusline", stdin="{}"))
+
+    def test_statusline_takes_the_project_from_the_folder(self):
+        self.project("alpha")
+        self.worktree(self.project("shop"), "shop-checkout")
+        line = lambda cwd, sid="auto": self.run_cproj("statusline", stdin=json.dumps({"session_id": sid, "cwd": str(cwd)}))
+        self.assertIn("no project", line(self.home))
+        self.assertIsNone(self.badge("auto"))
+        self.assertIn("◆ shop", line(self.projects / "shop-checkout/src"))
+        self.assertEqual((self.badge("auto")["sub"], self.badge("auto")["auto"]), ("checkout", True))
+        self.assertIn("› checkout", line(self.home))  # back in ~: the project stays
+        self.assertIn("◆ alpha", line(self.projects / "alpha"))  # an automatic badge follows the session
+        self.run_cproj("pick", "shop")  # one picked by hand never moves
+        self.assertIn("◆ shop", line(self.projects / "alpha", "test-session"))
+        self.run_cproj("session-end", stdin=json.dumps({"session_id": "auto"}))
+        self.assertIsNone(self.badge("auto"))
+        self.assertNotIn("session end", self.run_cproj("brief", "alpha"))  # no commits, no note
 
     # ------------------------------------------------------------ creating
 

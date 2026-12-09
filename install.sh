@@ -1,12 +1,13 @@
 #!/usr/bin/env bash
 # cproj installer — links the CLI and the two skills into every agent harness it finds, and wires the
-# status line, the SessionEnd hook and two keybindings into Claude Code. Idempotent; backs up what it replaces.
+# status line, the SessionEnd hook and two keybindings into Claude Code and Antigravity CLI. Idempotent; backs up what it replaces.
 #   ./install.sh              install (or update the links)
 #   ./install.sh --uninstall  remove links and settings entries again
 #
 # Skill locations:
 #   ~/.claude/skills                 Claude Code
 #   ~/.agents/skills                 Codex, Cline, pi, oh-my-pi, OpenClaw, OpenCode, Gemini CLI (shared standard dir)
+#   ~/.gemini/config/skills          Antigravity (real subdirs so Go's os.ReadDir discovers them)
 #   ~/.hermes/skills/productivity    Hermes Agent (only if ~/.hermes exists)
 set -euo pipefail
 
@@ -14,6 +15,7 @@ REPO="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 BIN="${CPROJ_BIN_DIR:-$HOME/.local/bin}"
 CLAUDE="${CLAUDE_CONFIG_DIR:-$HOME/.claude}"
 AGENTS="${CPROJ_AGENTS_SKILLS_DIR:-$HOME/.agents/skills}"
+GEMINI="${GEMINI_CONFIG_DIR:-$HOME/.gemini}"
 HERMES="${HERMES_HOME:-$HOME/.hermes}"
 BACKUP="${XDG_DATA_HOME:-$HOME/.local/share}/cproj/backups"
 MODE="${1:-install}"
@@ -30,6 +32,9 @@ if [ "$MODE" = "--uninstall" ]; then
       [ -L "$t/$s" ] && rm -f "$t/$s"
     done
   done
+  if [ -d "$GEMINI/config/skills" ]; then
+    rm -rf "$GEMINI/config/skills/project" "$GEMINI/config/skills/project-off"
+  fi
 else
   mkdir -p "$BIN"
   ln -sfn "$REPO/skills/project/scripts/cproj.py" "$BIN/cproj"
@@ -45,13 +50,21 @@ else
     done
     echo "skills linked into $t"
   done
+  if [ -d "$GEMINI" ]; then
+    for s in project project-off; do
+      mkdir -p "$GEMINI/config/skills/$s"
+      sed '/^disable-model-invocation:/d' "$REPO/skills/$s/SKILL.md" > "$GEMINI/config/skills/$s/SKILL.md"
+    done
+    ln -sfn "$REPO/skills/project/scripts" "$GEMINI/config/skills/project/scripts"
+    echo "skills installed into $GEMINI/config/skills"
+  fi
 fi
 
-python3 - "$MODE" "$CLAUDE" <<'PY'
+python3 - "$MODE" "$CLAUDE" "$GEMINI" <<'PY'
 import json, shutil, sys, time
 from pathlib import Path
 
-mode, claude = sys.argv[1], Path(sys.argv[2])
+mode, claude, gemini = sys.argv[1], Path(sys.argv[2]), Path(sys.argv[3])
 CMD_STATUS, CMD_END = "cproj statusline", "cproj session-end"
 KEYS = {"ctrl+x p": "command:project", "ctrl+x o": "command:project-off"}
 
@@ -66,6 +79,19 @@ def edit(path, fn):
         print(f"updated {path}")
 
 
+def statusline_field(d):
+    if mode == "--uninstall":
+        if str((d.get("statusLine") or {}).get("command", "")).endswith(CMD_STATUS):
+            del d["statusLine"]
+        return d
+    if "statusLine" not in d:
+        d["statusLine"] = {"type": "command", "command": CMD_STATUS, "padding": 0}
+    elif not str(d["statusLine"].get("command", "")).endswith(CMD_STATUS):
+        print(f"note: you already have a statusLine ({d['statusLine'].get('command')!r}); left it alone.\n"
+              f"      To show the project badge, use `{CMD_STATUS}` or call it from your own script.")
+    return d
+
+
 def settings(d):
     hooks = d.setdefault("hooks", {})
     ends = hooks.setdefault("SessionEnd", [])
@@ -76,17 +102,10 @@ def settings(d):
             del hooks["SessionEnd"]
         if not hooks:
             del d["hooks"]
-        if str((d.get("statusLine") or {}).get("command", "")).endswith(CMD_STATUS):
-            del d["statusLine"]
-        return d
+        return statusline_field(d)
     if not any(ours(h) for h in ends):
         ends.append({"hooks": [{"type": "command", "command": CMD_END, "timeout": 10}]})
-    if "statusLine" not in d:
-        d["statusLine"] = {"type": "command", "command": CMD_STATUS, "padding": 0}
-    elif not str(d["statusLine"].get("command", "")).endswith(CMD_STATUS):
-        print(f"note: you already have a statusLine ({d['statusLine'].get('command')!r}); left it alone.\n"
-              f"      To show the project badge, use `{CMD_STATUS}` or call it from your own script.")
-    return d
+    return statusline_field(d)
 
 
 def keybindings(d):
@@ -109,6 +128,8 @@ def keybindings(d):
 claude.mkdir(parents=True, exist_ok=True)
 edit(claude / "settings.json", settings)
 edit(claude / "keybindings.json", keybindings)
+if (gemini / "antigravity-cli").is_dir():
+    edit(gemini / "antigravity-cli/settings.json", statusline_field)
 PY
 
 if [ "$MODE" = "--uninstall" ]; then
@@ -116,5 +137,5 @@ if [ "$MODE" = "--uninstall" ]; then
 else
   case ":$PATH:" in *":$BIN:"*) ;; *) echo "note: add $BIN to your PATH";; esac
   echo "cproj installed. Restart your agent, then use /project (Claude Code: ctrl+x p), /project-off to leave.
-  Codex: \$project · pi / oh-my-pi: /skill:project · Hermes, Cline, OpenClaw, Gemini: /project"
+  Codex: \$project · pi / oh-my-pi: /skill:project · Antigravity, Hermes, Cline, OpenClaw, Gemini: /project"
 fi

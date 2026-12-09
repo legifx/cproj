@@ -34,7 +34,7 @@ reads your first message — in one shell call, typically under a second — and
 | **A briefing, not a tour** | Git state and recent commits, `CLAUDE.md` (with `@imports` resolved), status docs such as `HANDOFF.md` / `PROGRESS.md`, open issues and PRs, what differs on the server. |
 | **Pick in the session** | `/project` asks inside Claude Code; `/project weath` jumps straight in; ambiguous input gets a short multiple choice. |
 | **Grill me** | When the next step is not obvious, Claude asks one pointed question per round until the task fits in one sentence plus a done criterion. |
-| **Status line badge** | `◆ weather-station  local` while a project is active, in the project's own colour; `◆ shop › checkout` in a subproject; `◇ name` when you are merely inside a project folder. |
+| **Status line badge** | `◆ weather-station  local` while a project is active, in the project's own colour; `◆ shop › checkout` in a subproject; `◇ name` when you are merely inside a project folder. Without `/project`, the first project folder the session works in becomes its badge automatically: it stays when the session goes back to `~`, follows it into another project folder, and never replaces a project you picked. |
 | **Subprojects** | Big projects split into strands of work: git worktrees of a project fold into it automatically, and agents name the session's topic with `cproj sub payments` (reusing an existing one if it fits). Handoffs and sessions stay per subproject; `/project new shop-payments` is caught as a part of `shop`. |
 | **Handoffs** | Switching projects or leaving with `/project-off` writes a short handoff note; closing the terminal records a mechanical one (new commits, uncommitted files). The next briefing starts with it. |
 | **Resume sessions** | The briefing lists the last Claude sessions that touched the project, with a ready `claude -r <id>`. |
@@ -136,6 +136,7 @@ hermes skills install legifx/cproj/skills/project   # or: Hermes' own installer 
 | OpenClaw | `~/.agents/skills` · `~/.openclaw/skills` | `/project …` |
 | OpenCode | `~/.agents/skills` · `~/.config/opencode/skills` | `/project` or ask for it |
 | Gemini CLI | `~/.agents/skills` · `~/.gemini/skills` | `/project …` |
+| Antigravity CLI | `~/.gemini/config/skills` (copied by `install.sh`, plus its status line) | `/project …` |
 
 Tested end to end with Claude Code and Hermes Agent, and installed with the `skills` CLI; the other rows follow each
 agent's documentation — reports and fixes welcome.
@@ -145,7 +146,7 @@ What differs outside Claude Code:
 - **The index runs as the first tool call.** Claude Code executes `` !`cproj pick …` `` before the model starts (so
   does Hermes with `skills.inline_shell: true`); elsewhere the skill tells the agent to run it itself — one extra round-trip.
 - **Questions** use the harness's own question tool when it has one, otherwise a numbered list.
-- **Badge slots**: Claude Code, Codex (`CODEX_THREAD_ID`) and Hermes (via `${HERMES_SESSION_ID}` in the skill) get one
+- **Badge slots**: Claude Code, Codex (`CODEX_THREAD_ID`), Antigravity (`ANTIGRAVITY_CONVERSATION_ID`) and Hermes (via `${HERMES_SESSION_ID}` in the skill) get one
   badge per session. Other agents share one slot unless you set `CPROJ_SESSION`. Show the active project in any prompt
   or status bar with `cproj current` (`--json`, `--tsv`).
 - **Status line, SessionEnd hook, keybindings and the resume list** are Claude Code features; handoffs via
@@ -190,6 +191,7 @@ Copy [`config.example.json`](config.example.json) to `~/.config/cproj/config.jso
 |---|---|---|
 | `projects_dirs` | `["~/Projects"]` | Folders whose subfolders are projects; the first one receives new projects |
 | `skip_dirs` | `[]` | Subfolder names to leave out |
+| `group_dirs` | `{}` | Folders that hold one family of projects, with a name prefix: `{"~/Projects/acme": "acme-"}` makes `~/Projects/acme/shop` the project `acme-shop`. Worktrees in `<folder>/_worktrees/<project>/<topic>` become subprojects |
 | `server` | off | `{"host": "<ssh alias>", "roots": ["~"], "new_root": "~", "exclude": [...]}` |
 | `github` | `true` | Include your repos (owner, collaborator, organisation member) via `gh` |
 | `cold_days` | `120` | After how many quiet days a project moves to cold storage |

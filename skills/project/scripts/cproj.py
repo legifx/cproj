@@ -88,6 +88,11 @@ def load_config():
 
 CFG = load_config()
 PROJECT_DIRS = [Path(os.path.expanduser(d)) for d in CFG["projects_dirs"]]
+# Group folders hold several projects of one family: with {"~/Projects/acme": "acme-"} the folder
+# ~/Projects/acme/shop is the project "acme-shop". Worktrees live in <base>/_worktrees/<project>/<topic>.
+GROUP_DIRS = {Path(os.path.expanduser(d)): pre for d, pre in (CFG.get("group_dirs") or {}).items()}
+WORKTREE_DIR = "_worktrees"
+SCAN_DIRS = sorted([*PROJECT_DIRS, *GROUP_DIRS], key=lambda d: -len(str(d)))  # most specific first
 SERVER = CFG["server"]
 SSH = ["ssh", "-o", "ConnectTimeout=4", "-o", "BatchMode=yes", "-o", "LogLevel=ERROR", SERVER["host"]] if SERVER else []
 COLD_DAYS = CFG["cold_days"]
@@ -104,6 +109,26 @@ def sh(cmd, timeout=10, cwd=None):
         return r.stdout if r.returncode == 0 else ""
     except (subprocess.TimeoutExpired, OSError):
         return ""
+
+
+def local_name(d):
+    """Project name of a local folder: group prefix + folder name; a worktree is <project>-<topic>."""
+    d = Path(d)
+    if d.parent.parent.name == WORKTREE_DIR:
+        return f"{GROUP_DIRS.get(d.parent.parent.parent, '')}{d.parent.name}-{d.name}"
+    return GROUP_DIRS.get(d.parent, "") + d.name
+
+
+def folder_of(cwd):
+    """The project folder a path lies in: <base>/<name> or <base>/_worktrees/<project>/<topic>."""
+    s = str(cwd)
+    for b in SCAN_DIRS:
+        if s.startswith(f"{b}/"):
+            parts = s[len(str(b)) + 1:].split("/")
+            if parts[0] == WORKTREE_DIR:
+                return b.joinpath(*parts[:3]) if len(parts) >= 3 else None
+            return None if not parts[0] or (b / parts[0]) in GROUP_DIRS else b / parts[0]
+    return None
 
 
 def key_of(name):
@@ -175,17 +200,20 @@ def git_origin(path):
 def local_projects():
     idx, reg = read_index_md(), read_registry()
     skip = set(CFG["skip_dirs"])
-    dirs = {p.resolve() for base in PROJECT_DIRS if base.is_dir() for p in base.iterdir()
-            if p.is_dir() and not p.name.startswith(".") and p.name not in skip}
+    skip.add(WORKTREE_DIR)
+    dirs = {p.resolve() for base in SCAN_DIRS if base.is_dir() for p in base.iterdir()
+            if p.is_dir() and not p.name.startswith(".") and p.name not in skip and p.resolve() not in GROUP_DIRS}
+    dirs |= {p.resolve() for base in SCAN_DIRS for p in (base / WORKTREE_DIR).glob("*/*") if p.is_dir()}
     dirs |= {Path(r["path"]).resolve() for r in reg.values() if r.get("path") and Path(r["path"]).is_dir()}
     if TEMP_DIR.is_dir():
         dirs |= {p.resolve() for p in TEMP_DIR.iterdir() if (p / TEMP_MARK).is_file()}
 
     def one(d):
-        k = key_of(d.name)
+        name = local_name(d)
+        k = key_of(name)
         ts = sh(["git", "-C", str(d), "log", "-1", "--format=%ct"], 3).strip()
         r, i = reg.get(k, {}), idx.get(k, {})
-        e = {"key": k, "name": d.name, "local": str(d),
+        e = {"key": k, "name": name, "local": str(d),
              "desc": i.get("desc") or r.get("note") or "", "status": i.get("status") or r.get("status") or "",
              "entry": i.get("entry"), "updated": int(ts) if ts.isdigit() else int(d.stat().st_mtime),
              "github": gh_slug(git_origin(d)), "worktree_of": worktree_of(d)}
@@ -610,14 +638,15 @@ def gui_pick(lines, prompt=None):
 
 def session_id():
     """Which badge slot this call belongs to: $CPROJ_SESSION, else the harness's own session id (Codex, Gemini CLI,
-    Claude Code), else one slot per harness ("hermes") or a single "shared" one."""
+    Antigravity, Claude Code), else one slot per harness ("hermes") or a single "shared" one."""
     ids = {k: os.environ.get(k) for k in ("CPROJ_SESSION", "CODEX_THREAD_ID", "GEMINI_SESSION_ID",
-                                          "CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID")}
+                                          "ANTIGRAVITY_CONVERSATION_ID", "CLAUDE_CODE_SESSION_ID", "CLAUDE_SESSION_ID")}
     harness = (f"codex-{ids['CODEX_THREAD_ID']}" if ids["CODEX_THREAD_ID"] else
                f"gemini-{ids['GEMINI_SESSION_ID']}" if ids["GEMINI_SESSION_ID"] else
                "hermes" if os.environ.get("HERMES_INTERACTIVE") or os.environ.get("_HERMES_GATEWAY") else None)
     # Hermes shells carry no session id — "hermes" keeps them from borrowing an inherited Claude one
-    return ids["CPROJ_SESSION"] or harness or ids["CLAUDE_CODE_SESSION_ID"] or ids["CLAUDE_SESSION_ID"] or "shared"
+    return (ids["CPROJ_SESSION"] or harness or ids["ANTIGRAVITY_CONVERSATION_ID"]
+            or ids["CLAUDE_CODE_SESSION_ID"] or ids["CLAUDE_SESSION_ID"] or "shared")
 
 
 def current(fmt="plain"):
@@ -653,9 +682,10 @@ def current_badge(sid=None):
         return None
 
 
-def set_badge(e, sid=None, keep=None):
+def set_badge(e, sid=None, keep=None, auto=False):
     """e = a project or a subproject entry (sub_items); the badge keeps the parent's key and name.
-    keep = the previous badge, whose start (time, HEAD) still counts — a topic named later in the same session."""
+    keep = the previous badge, whose start (time, HEAD) still counts — a topic named later in the same session.
+    auto = taken from the folder the session works in, not picked: logged as "auto", so it never makes a project big."""
     sid = sid or session_id()
     if not sid:
         return False
@@ -666,13 +696,35 @@ def set_badge(e, sid=None, keep=None):
         "key": p["key"], "name": p["name"], "sub": sub, "sub_name": e.get("sub_name"), "color": color_of(p["key"]),
         "where": where(e), "local": e.get("local"), "server": e.get("server"),
         "github": e.get("github_name") or e.get("github"), "since": keep.get("since") or int(time.time()) if keep else int(time.time()),
-        "head": head},
+        "head": head, **({"auto": True} if auto else {})},
         ensure_ascii=False))
     mark_recent(p["key"])
     if sub:
         touch_sub(p["key"], sub, e["sub_name"], worktree=e.get("kind") == "worktree")
-    log_event("pick", p["key"], p["name"], sid, **({"sub": sub} if sub else {}))
+    log_event("auto" if auto else "pick", p["key"], p["name"], sid, **({"sub": sub} if sub else {}))
     return True
+
+
+def auto_badge(sid, cwd, b):
+    """Nothing picked yet: the project folder the session works in becomes its badge. It stays when the session
+    goes back to ~ and follows it into another project folder; a badge picked by hand is never touched."""
+    if b and not b.get("auto") or not sid or sid == "-":
+        return b
+    folder = folder_of(cwd)
+    if not folder or not folder.is_dir():
+        return b
+    main = worktree_of(folder)
+    root = Path(main) if main else folder
+    e = {"key": key_of(local_name(root)), "name": local_name(root), "local": str(root)}
+    if main:  # a worktree: project › topic
+        sname = short_name(local_name(folder), e["name"])
+        e = {**e, "local": str(folder), "parent": e, "sub": key_of(sname), "sub_name": sname, "kind": "worktree"}
+    if b and b["key"] == e["key"] and b.get("sub") == e.get("sub"):
+        return b
+    if b:
+        log_event("off", b["key"], b["name"], sid, **({"sub": b["sub"]} if b.get("sub") else {}))
+    set_badge(e, sid, auto=True)
+    return current_badge(sid)
 
 
 def clear_badge(sid=None):
@@ -681,14 +733,19 @@ def clear_badge(sid=None):
         (SESSIONS / f"{sid}.json").unlink(missing_ok=True)
 
 
-def work_summary(b):
-    """What the session changed in the project — mechanical, no model involved."""
+def work_counts(b):
+    """(new commits, uncommitted files) of the session in its project — mechanical, no model involved."""
     if not b or not b.get("local"):
-        return ""
+        return None
     d = b["local"]
     dirty = len(sh(["git", "-C", d, "status", "--porcelain"], 5).splitlines())
     commits = sh(["git", "-C", d, "log", "--oneline", f"{b['head']}..HEAD"], 5).splitlines() if b.get("head") else []
-    return f"{len(commits)} new commits, {dirty} uncommitted files"
+    return len(commits), dirty
+
+
+def work_summary(b):
+    c = work_counts(b)
+    return f"{c[0]} new commits, {c[1]} uncommitted files" if c else ""
 
 
 def left_project(b, verb):
@@ -733,13 +790,20 @@ def handoff(text, key=None):
 def session_end():
     """SessionEnd hook: close an open project with a mechanical handoff."""
     try:
-        sid = json.load(sys.stdin).get("session_id")
+        data = json.load(sys.stdin)
     except ValueError:
+        data = {}
+    sid = (data.get("session_id") or data.get("conversation_id") or data.get("conversationId")
+           or os.environ.get("ANTIGRAVITY_CONVERSATION_ID"))
+    if not sid:
         return
     b = current_badge(sid)
     if b:
-        log_event("end", b["key"], b["name"], sid, **({"sub": b["sub"]} if b.get("sub") else {}),
-                  text=f"Session ended without a handoff ({work_summary(b) or 'state unknown'}).")
+        c = work_counts(b)
+        # an automatic badge without new commits leaves no note: it would push real handoffs out of the briefing
+        if not (b.get("auto") and c and not c[0]):
+            log_event("end", b["key"], b["name"], sid, **({"sub": b["sub"]} if b.get("sub") else {}),
+                      text=f"Session ended without a handoff ({work_summary(b) or 'state unknown'}).")
         clear_badge(sid)
 
 
@@ -749,21 +813,24 @@ def statusline():
     except ValueError:
         data = {}
     cwd = (data.get("workspace") or {}).get("current_dir") or data.get("cwd") or ""
-    b = current_badge(data.get("session_id") or "-")
+    sid = data.get("session_id") or data.get("conversation_id") or data.get("conversationId") or "-"
+    b = auto_badge(sid, cwd, current_badge(sid))
     if b:
         loc = "local" if b.get("local") else "server" if b.get("server") else "GitHub"
         c = color_of(b["key"])  # from the config, so a changed colour shows at once
         parts = [f"\033[1;38;5;16;{sgr(c, bg=True)}m ◆ {b['name']} \033[0m"
                  + (f"\033[1;{sgr(c)}m › {b['sub_name']}\033[0m" if b.get("sub") else "")
                  + f"\033[2m {loc}\033[0m"]
+        if data.get("product") == "antigravity" and b.get("local") and not cwd.startswith(b["local"]):
+            cwd = b["local"]
     else:  # nothing picked: the working directory may still tell — a worktree as parent › sub
-        base = next((d for d in PROJECT_DIRS if cwd.startswith(f"{d}/")), None)
-        name = cwd[len(str(base)) + 1:].split("/")[0] if base else ""
-        main = worktree_of(base / name) if name else None
+        folder = folder_of(cwd)
+        name = local_name(folder) if folder else ""
+        main = worktree_of(folder) if folder else None
         if main:
-            pname = Path(main).name
+            pname = local_name(main)
             name = f"{pname} › {short_name(name, pname)}"
-        parts = [f"\033[{sgr(color_of(key_of(Path(main).name if main else name)))}m◇ {name}\033[0m" if name
+        parts = [f"\033[{sgr(color_of(key_of(local_name(main) if main else name)))}m◇ {name}\033[0m" if name
                  else "\033[2m◇ no project\033[0m"]
     model = (data.get("model") or {}).get("display_name")
     parts += [f"\033[2m{x}\033[0m" for x in (model, tilde(cwd) if cwd else None) if x]
@@ -780,7 +847,7 @@ def transcript_index():
     except (OSError, ValueError):
         old = {}
     new, changed = {}, False
-    cwd_re = re.compile(r'"cwd":\s*"(?:%s)/([^/"]+)' % "|".join(re.escape(str(d)) for d in PROJECT_DIRS))
+    cwd_re = re.compile(r'"cwd":\s*"([^"]+)"')
     for f in TRANSCRIPTS.glob("*/*.jsonl"):
         st, sid = f.stat(), f.stem
         o = old.get(sid)
@@ -790,7 +857,7 @@ def transcript_index():
         txt = f.read_text(errors="replace")
         titles = re.findall(r'"(?:customTitle|aiTitle)":\s*"((?:[^"\\]|\\.)*)"', txt)
         start = re.search(r'"cwd":\s*"([^"]+)"', txt)
-        new[sid] = {"mtime": st.st_mtime, "size": st.st_size, "keys": sorted({key_of(m) for m in cwd_re.findall(txt)}),
+        new[sid] = {"mtime": st.st_mtime, "size": st.st_size, "keys": sorted({key_of(local_name(d)) for d in map(folder_of, set(cwd_re.findall(txt))) if d}),
                     "title": json.loads(f'"{titles[-1]}"') if titles else "",
                     "start": start.group(1) if start else str(HOME)}
         changed = True
@@ -846,7 +913,7 @@ def brief_local(e):
     docs = []
     if e.get("entry") and CFG["index_md"]:
         docs.append((Path(os.path.expanduser(CFG["index_md"])).parent / e["entry"], 60))
-    docs += [(d / "CLAUDE.md", 60)] + [(d / n, 50) for n in STATUS_DOCS]
+    docs += [(d / "CLAUDE.md", 60), (d / "AGENTS.md", 60)] + [(d / n, 50) for n in STATUS_DOCS]
     if reg.get("docs") and str(reg["docs"]).endswith(".md"):
         docs.append((Path(reg["docs"]), 50))
     docs.append((d / "README.md", 45))
